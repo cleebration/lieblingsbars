@@ -1,122 +1,165 @@
 #!/usr/bin/env node
 /**
- * Generiert Bilder für alle 299 Lieblingsbars via Gemini Imagen 3
- * Speichert sie unter public/bars/{slug}.jpg
- * 
- * Nutzung:
- *   GEMINI_API_KEY=xxx node scripts/generate-images.mjs [--start 0] [--count 10] [--dry-run]
+ * Lieblingsbars: fehlende Bar-Bilder per Gemini-API erzeugen (Auftrag 550)
+ *
+ * Nutzung (Schlüssel aus .env.local oder Umgebung, wird nie ausgegeben):
+ *   node scripts/generate-images.mjs --mode probe          # 5 Probebilder
+ *   node scripts/generate-images.mjs --mode rest           # alle übrigen fehlenden Bilder
+ *   node scripts/generate-images.mjs --mode rest --dry-run # nur anzeigen, nichts erzeugen/bezahlen
+ *   optional: --slug <slug>   --max <n>
+ *
+ * - Prompts: data/image-prompts.json (slug -> Prompt, aus der Wortbedeutung geschrieben)
+ * - Bild: 16:9, 1K, JPEG -> public/bars/{slug}.jpg  (nur wenn die Datei noch fehlt)
+ * - Kosten: Zähler in scripts/generate-cost.json (über alle Läufe), HARTE Grenze MAX_EUR (Standard 15)
+ * - Modell / Preis überschreibbar per Umgebung: GEMINI_IMAGE_MODEL, PRICE_PER_IMAGE_EUR, MAX_EUR
  */
-
 import fs from 'fs';
 import path from 'path';
+import { execFileSync } from 'child_process';
 import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(__dirname, '..');
 
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-const DRY_RUN = process.argv.includes('--dry-run');
-const START_IDX = process.argv.includes('--start')
-  ? parseInt(process.argv[process.argv.indexOf('--start') + 1]) : 0;
-const COUNT = process.argv.includes('--count')
-  ? parseInt(process.argv[process.argv.indexOf('--count') + 1]) : 299;
-const ONLY_SLUG = process.argv.includes('--slug')
-  ? process.argv[process.argv.indexOf('--slug') + 1] : null;
+// .env.local lesen (nur GEMINI_API_KEY; Wert wird nie ausgegeben)
+function loadEnvLocal() {
+  const p = path.join(ROOT, '.env.local');
+  if (!fs.existsSync(p)) return;
+  for (const line of fs.readFileSync(p, 'utf-8').split('\n')) {
+    const m = line.match(/^\s*(?:export\s+)?([A-Z_]+)\s*=\s*(.*?)\s*$/);
+    if (m && !process.env[m[1]]) process.env[m[1]] = m[2].replace(/^['"]|['"]$/g, '');
+  }
+}
+loadEnvLocal();
 
-if (!GEMINI_API_KEY && !DRY_RUN) {
-  console.error('❌ Fehler: GEMINI_API_KEY fehlt');
-  process.exit(1);
+const arg = (n, d = null) => {
+  const i = process.argv.indexOf(n);
+  return i >= 0 ? process.argv[i + 1] : d;
+};
+const MODE = arg('--mode', 'probe');
+const DRY_RUN = process.argv.includes('--dry-run');
+const ONLY_SLUG = arg('--slug');
+const MAX_N = arg('--max') ? parseInt(arg('--max')) : Infinity;
+
+// Modell laut Übergabe (Preisseite 2026-11-29): gemini-nano-banana-2.1; Aufruf laut Doku: Interactions-API.
+const MODEL = process.env.GEMINI_IMAGE_MODEL || 'gemini-nano-banana-2.1';
+// Preis je 1K-Bild: Übergabe nennt 0,0336 $ (nano-banana-2.1); die offizielle Preisseite listet dieses Modell
+// beim Abruf nicht -> konservativ mit dem höchsten 1K-Preis der Familie (0,067 $, gemini-3.1-flash-image) rechnen
+// und 1 $ = 1 € setzen (Dollar-Betrag als Euro behandeln = Sicherheitsaufschlag).
+const PRICE_EUR = parseFloat(process.env.PRICE_PER_IMAGE_EUR || '0.067');
+const MAX_EUR = parseFloat(process.env.MAX_EUR || '15');
+const IMAGE_SIZE = '1K';
+const ASPECT = '16:9';
+const PROBE_SLUGS = ['unsichtbar', 'rockbar', 'schwimmbar', 'verformbar', 'abzaehlbar'];
+const MAX_TRIES = 3; // 1 Versuch + höchstens 2 Wiederholungen je Bild
+
+const API_KEY = process.env.GEMINI_API_KEY;
+if (!API_KEY && !DRY_RUN) {
+  console.error('FEHLER: GEMINI_API_KEY fehlt (.env.local)');
+  process.exit(2);
 }
 
 const bars = JSON.parse(fs.readFileSync(path.join(ROOT, 'data/bars.json'), 'utf-8'));
+const prompts = JSON.parse(fs.readFileSync(path.join(ROOT, 'data/image-prompts.json'), 'utf-8'));
 const outDir = path.join(ROOT, 'public/bars');
 fs.mkdirSync(outDir, { recursive: true });
 
-// Progress-Log
-const logPath = path.join(ROOT, 'scripts/generate-progress.json');
-let progress = {};
-if (fs.existsSync(logPath)) {
-  progress = JSON.parse(fs.readFileSync(logPath, 'utf-8'));
-  console.log(`✓ Progress geladen: ${Object.keys(progress).length} bereits fertig`);
-}
+const costPath = path.join(ROOT, 'scripts/generate-cost.json');
+let ledger = { spent_eur: 0, images: 0, model: MODEL, price_per_image_eur: PRICE_EUR, runs: [] };
+if (fs.existsSync(costPath)) ledger = { ...ledger, ...JSON.parse(fs.readFileSync(costPath, 'utf-8')) };
+const saveLedger = () => fs.writeFileSync(costPath, JSON.stringify(ledger, null, 2));
+const run = { start: new Date().toISOString(), mode: MODE, images: 0, spent_eur: 0, model: MODEL };
 
-async function generateImage(bar) {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/imagen-3.0-generate-002:predict?key=${GEMINI_API_KEY}`;
-  const payload = {
-    instances: [{ prompt: bar.imagePrompt }],
-    parameters: {
-      sampleCount: 1,
-      aspectRatio: "16:9",
-      safetyFilterLevel: "block_few",
-      personGeneration: "dont_allow",
-    }
-  };
-  
-  const resp = await fetch(url, {
+async function generate(prompt) {
+  const resp = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': API_KEY,
+      'Api-Revision': '2026-05-20',
+    },
+    body: JSON.stringify({
+      model: MODEL,
+      input: prompt,
+      response_format: { type: 'image', mime_type: 'image/jpeg', aspect_ratio: ASPECT, image_size: IMAGE_SIZE },
+    }),
   });
-  
   if (!resp.ok) {
-    const err = await resp.text();
-    throw new Error(`Gemini ${resp.status}: ${err.slice(0, 300)}`);
+    const err = (await resp.text()).replace(API_KEY, '***').slice(0, 300);
+    const e = new Error(`Gemini ${resp.status}: ${err}`);
+    e.status = resp.status;
+    throw e;
   }
-  
   const data = await resp.json();
-  if (!data.predictions?.[0]?.bytesBase64Encoded) {
-    throw new Error(`Kein Bild in Antwort: ${JSON.stringify(data).slice(0, 200)}`);
+  let b64 = data.output_image?.data;
+  if (!b64) {
+    for (const s of data.steps || []) {
+      for (const c of s.content || []) if (c.type === 'image' && c.data) b64 = c.data;
+    }
   }
-  
-  return Buffer.from(data.predictions[0].bytesBase64Encoded, 'base64');
+  if (!b64) throw new Error(`Kein Bild in Antwort: ${JSON.stringify(Object.keys(data))}`);
+  return Buffer.from(b64, 'base64');
 }
 
-async function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+function toJpegIfNeeded(buf, outPath) {
+  const isJpeg = buf[0] === 0xff && buf[1] === 0xd8;
+  if (isJpeg) { fs.writeFileSync(outPath, buf); return; }
+  const isPng = buf[0] === 0x89 && buf[1] === 0x50;
+  if (!isPng) throw new Error('Unbekanntes Bildformat in Antwort');
+  const tmp = outPath + '.png';
+  fs.writeFileSync(tmp, buf);
+  execFileSync('sips', ['-s', 'format', 'jpeg', '-s', 'formatOptions', '85', tmp, '--out', outPath], { stdio: 'ignore' });
+  fs.renameSync(tmp, path.join(ROOT, 'scripts', path.basename(tmp))); // nie löschen: PNG-Original aufbewahren
+}
 
-async function main() {
-  let subset = ONLY_SLUG 
-    ? bars.filter(b => b.slug === ONLY_SLUG)
-    : bars.slice(START_IDX, START_IDX + COUNT);
-  
-  console.log(`\n🍸 Starte Bildgenerierung für ${subset.length} Bars (ab Index ${START_IDX})`);
-  if (DRY_RUN) console.log('  [DRY RUN]');
-  
-  let generated = 0, skipped = 0, errors = 0;
-  
-  for (const bar of subset) {
-    const outPath = path.join(outDir, `${bar.slug}.jpg`);
-    
-    if (progress[bar.slug] || fs.existsSync(outPath)) {
-      console.log(`  ⏭  ${bar.name}`);
-      skipped++;
-      continue;
-    }
-    
-    process.stdout.write(`  🎨 ${bar.name}... `);
-    
-    if (DRY_RUN) {
-      console.log('[DRY RUN]');
-      generated++;
-      continue;
-    }
-    
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const missing = bars.filter((b) => !fs.existsSync(path.join(outDir, `${b.slug}.jpg`)));
+const noPrompt = missing.filter((b) => !prompts[b.slug]);
+if (noPrompt.length) { console.error(`FEHLER: kein Prompt für ${noPrompt.map((b) => b.slug).join(', ')}`); process.exit(2); }
+
+let todo;
+if (ONLY_SLUG) todo = missing.filter((b) => b.slug === ONLY_SLUG);
+else if (MODE === 'probe') todo = PROBE_SLUGS.map((s) => missing.find((b) => b.slug === s)).filter(Boolean);
+else if (MODE === 'rest') todo = missing;
+else { console.error('FEHLER: --mode probe|rest'); process.exit(2); }
+todo = todo.slice(0, MAX_N);
+
+console.log(`Modell ${MODEL} · ${IMAGE_SIZE} ${ASPECT} · Preisannahme ${PRICE_EUR} EUR/Bild · Grenze ${MAX_EUR} EUR`);
+console.log(`Bars ohne Bild: ${missing.length} · in diesem Lauf: ${todo.length} · bisher verbraucht: ${ledger.spent_eur.toFixed(3)} EUR`);
+console.log(`Obergrenze dieses Laufs: ${(todo.length * PRICE_EUR).toFixed(2)} EUR (ohne Wiederholungen)`);
+if (DRY_RUN) { todo.forEach((b) => console.log('  [trocken]', b.slug)); process.exit(0); }
+
+let stop = null, consecutiveErrors = 0;
+for (const bar of todo) {
+  const outPath = path.join(outDir, `${bar.slug}.jpg`);
+  let ok = false;
+  for (let t = 1; t <= MAX_TRIES && !ok; t++) {
+    if (ledger.spent_eur + PRICE_EUR > MAX_EUR) { stop = `KOSTENGRENZE ${MAX_EUR} EUR erreicht`; break; }
+    process.stdout.write(`  ${bar.name} (Versuch ${t})... `);
     try {
-      const imgBuf = await generateImage(bar);
-      fs.writeFileSync(outPath, imgBuf);
-      progress[bar.slug] = { file: outPath, ts: new Date().toISOString() };
-      fs.writeFileSync(logPath, JSON.stringify(progress, null, 2));
-      generated++;
-      console.log(`✓ (${Math.round(imgBuf.length/1024)}KB)`);
-      await sleep(1200); // Rate limit: ~50 req/min
-    } catch (err) {
-      console.log(`✗ ${err.message}`);
-      errors++;
-      await sleep(3000);
+      const buf = await generate(prompts[bar.slug]);
+      // bezahlt wird für gelieferte Bilder: sofort verbuchen, bevor etwas anderes schiefgehen kann
+      ledger.spent_eur = +(ledger.spent_eur + PRICE_EUR).toFixed(4); ledger.images += 1;
+      run.images += 1; run.spent_eur = +(run.spent_eur + PRICE_EUR).toFixed(4);
+      saveLedger();
+      toJpegIfNeeded(buf, outPath);
+      ok = true; consecutiveErrors = 0;
+      console.log(`ok (${Math.round(fs.statSync(outPath).size / 1024)} KB)`);
+      await sleep(1500);
+    } catch (e) {
+      console.log(`Fehler ${e.message}`);
+      if (e.status === 402 || e.status === 401 || e.status === 403) { stop = `ABBRUCH ${e.status} (Guthaben/Schlüssel)`; break; }
+      if (e.status === 404 || e.status === 400) consecutiveErrors += 1;
+      await sleep(e.status === 429 ? 20000 : 3000);
     }
   }
-  
-  console.log(`\n✅ Fertig! Generiert: ${generated}, Übersprungen: ${skipped}, Fehler: ${errors}`);
-  console.log(`   Bilder in: public/bars/`);
+  if (stop) break;
+  if (!ok) consecutiveErrors += 1;
+  if (consecutiveErrors >= 3) { stop = 'ABBRUCH: 3 Fehler in Folge'; break; }
 }
 
-main().catch(err => { console.error('Fatal:', err); process.exit(1); });
+run.end = new Date().toISOString(); run.stop = stop;
+ledger.runs.push(run); saveLedger();
+const left = bars.filter((b) => !fs.existsSync(path.join(outDir, `${b.slug}.jpg`))).length;
+console.log(`\nERGEBNIS: neu ${run.images} Bilder · Kosten dieser Lauf ${run.spent_eur.toFixed(3)} EUR · gesamt ${ledger.spent_eur.toFixed(3)} von ${MAX_EUR} EUR · noch ohne Bild: ${left}`);
+if (stop) { console.log(stop); process.exit(3); }
