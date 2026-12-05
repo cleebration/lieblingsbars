@@ -188,6 +188,8 @@ export default async function BarPage({ params }) {
 
       <footer className="footer">
         © Lieblingsbars — Alle Bars sind fiktiv, alle Drinks erfunden, alle Träume echt.
+        <br />
+        Ein Kunstprojekt von <a href="https://www.cleebration.com" target="_blank" rel="noopener">cleebration</a>
       </footer>
     </>
   );
