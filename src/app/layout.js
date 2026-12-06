@@ -1,13 +1,16 @@
 import "./globals.css";
 
 export const metadata = {
+  metadataBase: new URL("https://lieblingsbars.cleebration.com"),
   title: "Lieblingsbars — Fiktive Bars für echte Träumer",
   description: "299 fiktive Bars, jede mit einem Namen, der eine Möglichkeit beschreibt.",
   openGraph: {
     title: "Lieblingsbars",
     description: "Fiktive Bars für echte Träumer",
     type: "website",
+    images: [{ url: "/og-image.jpg", width: 1200, height: 630, alt: "Lieblingsbars – Fiktive Bars für echte Träumer" }],
   },
+  twitter: { card: "summary_large_image" },
 };
 
 export default function RootLayout({ children }) {

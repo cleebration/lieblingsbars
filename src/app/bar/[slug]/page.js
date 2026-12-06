@@ -29,6 +29,13 @@ export async function generateMetadata({ params }) {
   return {
     title: `${bar.name} — Lieblingsbars`,
     description: bar.tagline,
+    openGraph: {
+      title: `${bar.name} — Lieblingsbars`,
+      description: bar.tagline,
+      type: "website",
+      images: [{ url: getBarImageUrl(bar) || "/og-image.jpg", alt: bar.name }],
+    },
+    twitter: { card: "summary_large_image" },
   };
 }
 
